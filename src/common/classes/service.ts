@@ -4,7 +4,7 @@ import { BaseRepository } from './repository';
 import { QueryDTO } from 'src/common/dto/query.dto';
 
 @Injectable()
-export class BaseService<T> {
+export class BaseService<T extends object> {
   entityName: string;
 
   constructor(protected baseRepository: BaseRepository<T>, protected prisma: PrismaService, entityName: string) {

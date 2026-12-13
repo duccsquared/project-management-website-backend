@@ -1,11 +1,18 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
-import { buildPrismaQuery } from 'src/common/utils/buildPrismaQuery';
 import { QueryDTO } from 'src/common/dto/query.dto';
+import {
+  buildInclude,
+  buildPrismaQuery,
+  buildWhere,
+  parsePagination,
+} from 'src/common/utils/buildPrismaQuery';
+import { ModelMeta, getModelMeta } from 'src/common/utils/prismaSchema';
 
 interface PrismaDelegate {
   findMany(args?: any): Promise<any[]>;
   findUnique(args: any): Promise<any>;
+  count(args?: any): Promise<number>;
   create(args: any): Promise<any>;
   update(args: any): Promise<any>;
   updateMany(args: any): Promise<any>;
@@ -13,125 +20,114 @@ interface PrismaDelegate {
   deleteMany(args: any): Promise<any>;
 }
 
-/**
- * Returns the set of writable (scalar) field names for a Prisma model from the
- * client's runtime data model. Relation fields (kind === 'object'), read-only
- * managed fields (@updatedAt) and virtual fields that don't exist in the schema
- * are excluded. Falls back to no filtering when the metadata isn't available.
- */
-type PrismaRuntimeField = {
-  kind?: string;
-  isUpdatedAt?: boolean;
-  name?: string;
-};
-
-function getScalarFields(prisma: PrismaService, entityName: string): Set<string> | null {
-  try {
-    const runtimeDataModel = (prisma as unknown as {
-      _runtimeDataModel?: {
-        models?: Record<string, { fields?: PrismaRuntimeField[] }>;
-      };
-    })._runtimeDataModel;
-    const modelMeta = runtimeDataModel?.models?.[entityName];
-    const fields = modelMeta?.fields;
-    if (!Array.isArray(fields)) {
-      return null;
-    }
-
-    const scalarFieldNames = fields
-      // Only scalar (writable) fields. Relations (kind === 'object') need
-      // nested connect/disconnect syntax and can't be set from raw arrays.
-      .filter((field: PrismaRuntimeField) => field.kind === 'scalar')
-      // @updatedAt fields are managed by Prisma and always overridden.
-      .filter((field: PrismaRuntimeField) => !field.isUpdatedAt)
-      .map((field: PrismaRuntimeField) => field.name)
-      .filter((name): name is string => typeof name === 'string');
-
-    return new Set<string>(scalarFieldNames);
-  } catch {
-    return null;
-  }
+export interface Page<R> {
+  data: R[];
+  meta: { page: number; limit: number; total: number; totalPages: number };
 }
 
-@Injectable()
-export class BaseRepository<T> {
-    entityName: string;
+/**
+ * Not decorated with @Injectable(): it takes a plain string, which Nest's DI
+ * can't resolve. Subclasses are the injectable ones, e.g.
+ *
+ *   @Injectable()
+ *   export class ProjectsRepository extends BaseRepository<Prisma.ProjectUncheckedCreateInput> {
+ *     constructor(prisma: PrismaService) { super(prisma, 'Project'); }
+ *   }
+ *
+ * `entityName` may be the model name ('Project') or delegate name ('project').
+ */
+export abstract class BaseRepository<T extends object> {
+  protected readonly model: ModelMeta;
 
-  constructor(protected prisma: PrismaService, entityName: string) {
-    this.entityName = entityName;
+  protected constructor(
+    protected readonly prisma: PrismaService,
+    entityName: string,
+  ) {
+    // Throws at startup if the name doesn't match a model, instead of
+    // failing (or silently falling back) on the first request.
+    this.model = getModelMeta(entityName);
+  }
+
+  protected get delegate(): PrismaDelegate {
+    return (this.prisma as unknown as Record<string, PrismaDelegate>)[this.model.delegate];
   }
 
   async getAll(query: QueryDTO): Promise<any[]> {
-    const prismaQuery = buildPrismaQuery(query);
-    return (this.prisma[this.entityName] as unknown as PrismaDelegate).findMany(prismaQuery);
+    return this.delegate.findMany(buildPrismaQuery(this.model.name, query));
+  }
+
+  /** Same as getAll, but also returns the total count for pagination UIs. */
+  async getPage(query: QueryDTO): Promise<Page<any>> {
+    const { page, limit } = parsePagination(query);
+    const args = buildPrismaQuery(this.model.name, query);
+    const [data, total] = await Promise.all([
+      this.delegate.findMany(args),
+      this.delegate.count({ where: args.where }),
+    ]);
+    return { data, meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
   }
 
   async getById(id: number, query: QueryDTO): Promise<any> {
-    const prismaQuery = buildPrismaQuery(query);
-    return (this.prisma[this.entityName] as unknown as PrismaDelegate).findUnique({ include: prismaQuery.include, where: { id } });
+    const record: unknown = await this.delegate.findUnique({
+      where: { id },
+      include: buildInclude(this.model.name, query),
+    });
+    if (record === null || record === undefined) {
+      throw new NotFoundException(`${this.model.name} ${id} not found`);
+    }
+    return record;
   }
 
   async create(data: T): Promise<any> {
-    return (this.prisma[this.entityName] as unknown as PrismaDelegate).create({ data: this.sanitizeData(data) });
+    return this.delegate.create({ data: this.sanitizeData(data) });
   }
 
-  async update(id: number, data: T): Promise<any> {
-    return (this.prisma[this.entityName] as unknown as PrismaDelegate).update({ where: { id }, data: this.sanitizeData(data) });
+  async update(id: number, data: Partial<T>): Promise<any> {
+    // Prisma throws P2025 if the row doesn't exist; PrismaExceptionFilter maps it to a 404.
+    return this.delegate.update({ where: { id }, data: this.sanitizeData(data) });
   }
 
-  async updateMany(query: QueryDTO, data: T): Promise<any> {
-    const prismaQuery = buildPrismaQuery(query);
-    return (this.prisma[this.entityName] as unknown as PrismaDelegate).updateMany({ where: prismaQuery.where, data: this.sanitizeData(data) });
+  async updateMany(query: QueryDTO, data: Partial<T>): Promise<any> {
+    return this.delegate.updateMany({
+      where: this.requireFilter(query),
+      data: this.sanitizeData(data),
+    });
   }
 
   async delete(id: number): Promise<any> {
-    return (this.prisma[this.entityName] as unknown as PrismaDelegate).delete({ where: { id } });
+    return this.delegate.delete({ where: { id } });
   }
 
   async deleteMany(query: QueryDTO): Promise<any> {
-    const prismaQuery = buildPrismaQuery(query);
-    return (this.prisma[this.entityName] as unknown as PrismaDelegate).deleteMany({ where: prismaQuery.where });
+    return this.delegate.deleteMany({ where: this.requireFilter(query) });
+  }
+
+  /** Bulk writes ignore page/limit, so an empty filter would hit every row. */
+  private requireFilter(query: QueryDTO) {
+    const where = buildWhere(this.model.name, query);
+    if (Object.keys(where).length === 0) {
+      throw new BadRequestException('Bulk updates/deletes require at least one filter.');
+    }
+    return where;
   }
 
   /**
-   * Removes any fields that Prisma would reject in a write operation:
-   * - relation fields (e.g. `assignments`, `members`) which need nested
-   *   connect/disconnect syntax, not raw arrays
-   * - read-only managed fields (`@updatedAt`)
-   * - extra fields not present in the Prisma schema (e.g. `assignedTo`)
-   *
-   * The client payload is often the full serialized resource (including
-   * relations and computed properties), so we only pass writable scalars.
+   * Keeps only fields Prisma will accept in a write, using the schema:
+   * drops relations (need nested connect syntax), the id (belongs in `where`),
+   * @updatedAt fields (managed by Prisma), and anything not in the model
+   * (computed props the client echoed back). Scalars, enums, Json and scalar
+   * lists are kept.
    */
-  private sanitizeData(data: T): Partial<T> {
-    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
-      return data as Partial<T>;
-    }
-
-    // The id belongs in `where`, never in `data`, and clients typically echo
-    // the whole resource back. Drop it up front.
-    const dataRecord: Record<string, unknown> = { ...(data as Record<string, unknown>) };
-    delete dataRecord['id'];
-
-    const scalarFields = getScalarFields(this.prisma, this.entityName);
-    if (scalarFields === null) {
-      // Metadata unavailable: drop only relation-looking arrays and the id.
-      const sanitized: Record<string, unknown> = {};
-      for (const [key, value] of Object.entries(dataRecord)) {
-        if (Array.isArray(value) || (value !== null && typeof value === 'object')) {
-          continue; // drop nested objects / arrays (relations)
-        }
-        sanitized[key] = value;
-      }
-      return sanitized as Partial<T>;
-    }
-
+  private sanitizeData(data: Partial<T>): Record<string, unknown> {
     const sanitized: Record<string, unknown> = {};
-    for (const key of Object.keys(dataRecord)) {
-      if (scalarFields.has(key)) {
-        sanitized[key] = dataRecord[key];
-      }
+    if (data === null || typeof data !== 'object') return sanitized;
+
+    for (const [key, value] of Object.entries(data)) {
+      const field = this.model.fields.get(key);
+      if (!field || value === undefined) continue;
+      if (field.kind === 'object' || field.isId || field.isUpdatedAt) continue;
+      sanitized[key] = value;
     }
-    return sanitized as Partial<T>;
+    return sanitized;
   }
 }

@@ -3,7 +3,7 @@ import { PrismaService } from 'prisma/prisma.service';
 import { BaseService } from './service';
 import { QueryDTO } from 'src/common/dto/query.dto';
 
-export class BaseController<T> {
+export class BaseController<T extends object> {
 
   entityName: string;
 
