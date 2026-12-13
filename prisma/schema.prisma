@@ -36,6 +36,8 @@ model Projects {
   members       ProjectMembers[]
   roles         Roles[]
   tasks         Tasks[]
+  statuses      Statuses[]
+  priorities    Priorities[]
   activityLogs  ActivityLogs[]
 
   createdAt     DateTime         @default(now()) @map("created_at")
@@ -84,13 +86,16 @@ model Tasks {
   id            Int                @id @default(autoincrement())
   name          String
   description   String?
-  status        String
-  priority      String
+
   position      Int
   projectId     Int                @map("project_id")
+  statusId      Int?               @map("status_id")
+  priorityId    Int?               @map("priority_id")
   dueDate       DateTime?          @map("due_date")
 
   project       Projects           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  status        Statuses?          @relation(fields: [priorityId], references: [id], onDelete: Cascade)
+  priority      Priorities?        @relation(fields: [statusId], references: [id], onDelete: Cascade)
   assignments   TaskAssignments[]
   attachments   Attachments[]
   comments      Comments[]
@@ -167,4 +172,34 @@ model ActivityLogs {
   @@index([userId])
   @@index([taskId])
   @@index([projectId, createdAt])
+}
+
+model Statuses {
+  id              Int              @id @default(autoincrement())
+  name            String
+  projectId       Int              @map("project_id")
+
+  project         Projects         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  tasks           Tasks[]
+
+  createdAt       DateTime         @default(now()) @map("created_at")
+  updatedAt       DateTime         @updatedAt @map("updated_at")
+
+  @@unique([projectId, name])
+  @@index([projectId])
+}
+
+model Priorities {
+  id              Int              @id @default(autoincrement())
+  name            String
+  projectId       Int              @map("project_id")
+
+  project         Projects         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  tasks           Tasks[]
+
+  createdAt       DateTime         @default(now()) @map("created_at")
+  updatedAt       DateTime         @updatedAt @map("updated_at")
+
+  @@unique([projectId, name])
+  @@index([projectId])
 }
