@@ -94,8 +94,8 @@ model Tasks {
   dueDate       DateTime?          @map("due_date")
 
   project       Projects           @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  status        Statuses?          @relation(fields: [priorityId], references: [id], onDelete: Cascade)
-  priority      Priorities?        @relation(fields: [statusId], references: [id], onDelete: Cascade)
+  status        Statuses?          @relation(fields: [statusId], references: [id], onDelete: Cascade)
+  priority      Priorities?        @relation(fields: [priorityId], references: [id], onDelete: Cascade)
   assignments   TaskAssignments[]
   attachments   Attachments[]
   comments      Comments[]
