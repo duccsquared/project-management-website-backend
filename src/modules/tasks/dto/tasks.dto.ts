@@ -8,4 +8,10 @@ export class TaskDTO {
   position?: number;
   dueDate?: Date;
   createdAt?: Date;
+  assignments?: TaskAssignmentDTO[];
+}
+
+export class TaskAssignmentDTO {
+  id?: number;
+  projectMemberId?: number;
 }

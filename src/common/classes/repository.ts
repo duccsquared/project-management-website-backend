@@ -1,4 +1,5 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { QueryDTO } from 'src/common/dto/query.dto';
 import {
@@ -8,6 +9,12 @@ import {
   parsePagination,
 } from 'src/common/utils/buildPrismaQuery';
 import { ModelMeta, getModelMeta } from 'src/common/utils/prismaSchema';
+import {
+  buildNestedCreate,
+  buildNestedSync,
+  resolveToManyRelation,
+  sanitizeScalarData,
+} from 'src/common/utils/nestedWrites';
 
 interface PrismaDelegate {
   findMany(args?: any): Promise<any[]>;
@@ -39,6 +46,17 @@ export interface Page<R> {
 export abstract class BaseRepository<T extends object> {
   protected readonly model: ModelMeta;
 
+  /**
+   * To-many relations that may be sent as a full list on create/update, e.g.
+   *
+   *   protected readonly syncableRelations = ['assignments'];
+   *
+   * The backend then diffs the list against what is stored and applies the
+   * creates/updates/deletes itself, in the same query as the parent write.
+   * Off by default because "replace the list" deletes rows by design.
+   */
+  protected readonly syncableRelations: string[] = [];
+
   protected constructor(
     protected readonly prisma: PrismaService,
     entityName: string,
@@ -46,10 +64,18 @@ export abstract class BaseRepository<T extends object> {
     // Throws at startup if the name doesn't match a model, instead of
     // failing (or silently falling back) on the first request.
     this.model = getModelMeta(entityName);
+    // Same idea for the relations a subclass opted into syncing.
+    for (const name of this.syncableRelations) {
+      resolveToManyRelation(this.model.name, name);
+    }
   }
 
   protected get delegate(): PrismaDelegate {
-    return (this.prisma as unknown as Record<string, PrismaDelegate>)[this.model.delegate];
+    return this.delegateOf(this.prisma);
+  }
+
+  private delegateOf(client: Prisma.TransactionClient | PrismaService): PrismaDelegate {
+    return (client as unknown as Record<string, PrismaDelegate>)[this.model.delegate];
   }
 
   async getAll(query: QueryDTO): Promise<any[]> {
@@ -79,15 +105,33 @@ export abstract class BaseRepository<T extends object> {
   }
 
   async create(data: T): Promise<any> {
-    return this.delegate.create({ data: this.sanitizeData(data) });
+    const { scalars, relations } = this.splitData(data as Partial<T>);
+    return this.delegate.create({
+      data: { ...scalars, ...this.nestedCreate(relations) },
+    });
   }
 
   async update(id: number, data: Partial<T>): Promise<any> {
-    // Prisma throws P2025 if the row doesn't exist; PrismaExceptionFilter maps it to a 404.
-    return this.delegate.update({ where: { id }, data: this.sanitizeData(data) });
+    const { scalars, relations } = this.splitData(data);
+
+    if (Object.keys(relations).length === 0) {
+      // Prisma throws P2025 if the row doesn't exist; PrismaExceptionFilter maps it to a 404.
+      return this.delegate.update({ where: { id }, data: scalars });
+    }
+
+    // Diffing a relation needs a read before the write, so both go in one
+    // transaction to keep a concurrent request from slipping in between.
+    return this.prisma.$transaction(async (tx): Promise<unknown> => {
+      const nested = await this.nestedSync(tx, id, relations);
+      return this.delegateOf(tx).update({
+        where: { id },
+        data: { ...scalars, ...(nested ?? {}) },
+      });
+    });
   }
 
   async updateMany(query: QueryDTO, data: Partial<T>): Promise<any> {
+    // Nested writes are not available on updateMany, so only scalars are applied.
     return this.delegate.updateMany({
       where: this.requireFilter(query),
       data: this.sanitizeData(data),
@@ -112,22 +156,60 @@ export abstract class BaseRepository<T extends object> {
   }
 
   /**
+   * Splits a payload into scalar fields and the to-many relations that may be
+   * sent as a list. Relations that are not allowed to sync are left out
+   * entirely, exactly as before.
+   */
+  private splitData(data: Partial<T> | null | undefined): {
+    scalars: Record<string, unknown>;
+    relations: Record<string, unknown>;
+  } {
+    const scalars = this.sanitizeData(data);
+    const relations: Record<string, unknown> = {};
+    if (data === null || typeof data !== 'object') return { scalars, relations };
+
+    for (const name of this.syncableRelations) {
+      const value = (data as Record<string, unknown>)[name];
+      if (value !== undefined) relations[name] = value;
+    }
+    return { scalars, relations };
+  }
+
+  private nestedCreate(relations: Record<string, unknown>): Record<string, unknown> {
+    const nested: Record<string, unknown> = {};
+    for (const [name, value] of Object.entries(relations)) {
+      if (value === null) continue;
+      const write = buildNestedCreate(resolveToManyRelation(this.model.name, name), value);
+      if (write) nested[name] = write;
+    }
+    return nested;
+  }
+
+  private async nestedSync(
+    tx: Prisma.TransactionClient,
+    id: number,
+    relations: Record<string, unknown>,
+  ): Promise<Record<string, unknown> | undefined> {
+    const nested: Record<string, unknown> = {};
+    for (const [name, value] of Object.entries(relations)) {
+      const write =
+        value === null
+          ? // null clears the relation
+            { deleteMany: {} }
+          : await buildNestedSync(tx, resolveToManyRelation(this.model.name, name), id, value);
+      if (write) nested[name] = write;
+    }
+    return Object.keys(nested).length ? nested : undefined;
+  }
+
+  /**
    * Keeps only fields Prisma will accept in a write, using the schema:
    * drops relations (need nested connect syntax), the id (belongs in `where`),
    * @updatedAt fields (managed by Prisma), and anything not in the model
    * (computed props the client echoed back). Scalars, enums, Json and scalar
    * lists are kept.
    */
-  private sanitizeData(data: Partial<T>): Record<string, unknown> {
-    const sanitized: Record<string, unknown> = {};
-    if (data === null || typeof data !== 'object') return sanitized;
-
-    for (const [key, value] of Object.entries(data)) {
-      const field = this.model.fields.get(key);
-      if (!field || value === undefined) continue;
-      if (field.kind === 'object' || field.isId || field.isUpdatedAt) continue;
-      sanitized[key] = value;
-    }
-    return sanitized;
+  private sanitizeData(data: Partial<T> | null | undefined): Record<string, unknown> {
+    return sanitizeScalarData(this.model, data);
   }
 }
