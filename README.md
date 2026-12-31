@@ -103,3 +103,15 @@ Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
  - Command to regenerate the prisma client: npx prisma generate
  - Command to migrate the prisma client:  npx prisma migrate dev
  - Command to sync the database schema:  npx prisma db push
+
+ ## Sample Data 
+
+ Command: 
+ npm run seed:project -- --owner john.smith@gmail.com
+
+ Other arguments:
+ - --tasks 25 (creates project with 25 tasks)
+ - --members 5 (creates project with 5 members)
+ - --seed 42 (sets pseudorandom seed to 42)
+ - --dry-run (runs generation without saving)
+ - --clean (deletes project starting with [Seed] and users without projects)
