@@ -3,6 +3,7 @@ import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { LoginDTO, RegisterDTO } from './dto/auth.dto';
+import { hashPassword, verifyPassword } from '../../common/utils/password';
 
 @Injectable()
 export class AuthService {
@@ -23,7 +24,7 @@ export class AuthService {
     const user = await this.prisma.users.create({
       data: {
         email: dto.email,
-        password: dto.password,
+        password: await hashPassword(dto.password),
         name: dto.name,
       },
     });
@@ -36,7 +37,7 @@ export class AuthService {
       where: { email: dto.email },
     });
 
-    if (!user || user.password !== dto.password) {
+    if (!user || !(await verifyPassword(dto.password, user.password))) {
       throw new UnauthorizedException('Invalid credentials');
     }
 

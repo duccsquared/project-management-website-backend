@@ -32,6 +32,9 @@ export const MAX_INCLUDE_DEPTH = 3;
 
 const RESERVED_KEYS = ['page', 'limit', 'sortBy', 'order', 'include'];
 
+// Filtering or sorting on these would leak their contents bit by bit.
+const HIDDEN_FIELDS = new Set(['password']);
+
 const TO_MANY_FILTERS = ['some', 'every', 'none'] as const;
 type ToManyFilter = (typeof TO_MANY_FILTERS)[number];
 
@@ -183,7 +186,7 @@ function resolveFilterKey(root: ModelMeta, key: string) {
   }
 
   const leaf = model.fields.get(leafName);
-  if (!leaf) fail(`Unknown field '${leafName}' on ${model.name}.`);
+  if (!leaf || HIDDEN_FIELDS.has(leafName)) fail(`Unknown field '${leafName}' on ${model.name}.`);
   if (leaf.kind === 'object') {
     fail(`'${leafName}' on ${model.name} is a relation; filter on one of its fields instead.`);
   }
@@ -270,7 +273,9 @@ export function buildOrderBy(modelName: string, query: QueryDTO) {
     let current = model;
     names.forEach((name, i) => {
       const field = current.fields.get(name);
-      if (!field) fail(`Cannot sort by '${sortBy}': unknown field '${name}' on ${current.name}.`);
+      if (!field || HIDDEN_FIELDS.has(name)) {
+        fail(`Cannot sort by '${sortBy}': unknown field '${name}' on ${current.name}.`);
+      }
       if (field.isList) fail(`Cannot sort by '${sortBy}': '${name}' is a list.`);
       const isLeaf = i === names.length - 1;
       if (isLeaf && field.kind === 'object') fail(`Cannot sort by relation '${name}'.`);

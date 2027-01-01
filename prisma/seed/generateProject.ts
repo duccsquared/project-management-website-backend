@@ -7,7 +7,7 @@
 /** Every seeded account and project is marked, so `--clean` can find them. */
 export const SEED_EMAIL_DOMAIN = 'seed.taskflow.test';
 export const SEED_PROJECT_PREFIX = '[Seed] ';
-/** Plain text because AuthService currently compares passwords as-is. */
+/** The login password for seeded users. seedProject.ts hashes it before saving. */
 export const SEED_PASSWORD = '123456';
 
 /**

@@ -11,6 +11,7 @@ import {
   SEED_PROJECT_PREFIX,
   generateProject,
 } from './generateProject';
+import { hashPassword } from '../../src/common/utils/password';
 
 const HELP = `Usage: npm run seed:project -- [options]
 
@@ -51,7 +52,12 @@ async function insertProject(
 
   // An existing owner takes the place of the first generated user.
   const newUsers = owner ? plan.users.slice(1) : plan.users;
-  await tx.users.createMany({ data: newUsers, skipDuplicates: true });
+  await tx.users.createMany({
+    data: await Promise.all(
+      newUsers.map(async (user) => ({ ...user, password: await hashPassword(user.password) })),
+    ),
+    skipDuplicates: true,
+  });
   const found = await tx.users.findMany({
     where: { email: { in: newUsers.map((user) => user.email) } },
   });
